@@ -548,15 +548,12 @@ msg_info "Installing base packages in image"
 if virt-customize -a "$WORK_FILE" --install qemu-guest-agent,curl,ca-certificates >/dev/null 2>&1; then
   msg_ok "Installed base packages"
 
-  msg_info "Installing Docker (this may take 2-5 minutes)"
-  if virt-customize -q -a "$WORK_FILE" --run-command "curl -fsSL https://get.docker.com | sh" >/dev/null 2>&1 &&
-    virt-customize -q -a "$WORK_FILE" --run-command "systemctl enable docker" >/dev/null 2>&1; then
-    msg_ok "Installed Docker"
-
-    msg_info "Configuring Docker daemon"
-    # Optimize Docker daemon configuration
-    virt-customize -q -a "$WORK_FILE" --run-command "mkdir -p /etc/docker" >/dev/null 2>&1
-    virt-customize -q -a "$WORK_FILE" --run-command 'cat > /etc/docker/daemon.json << EOF
+  msg_info "Installing and configuring Docker (this may take 2-5 minutes)"
+  # Install, enable and configure Docker in a single appliance boot
+  if virt-customize -q -a "$WORK_FILE" --run-command 'curl -fsSL https://get.docker.com | sh
+systemctl enable docker
+mkdir -p /etc/docker
+cat > /etc/docker/daemon.json << "DAEMON"
 {
   "storage-driver": "overlay2",
   "log-driver": "json-file",
@@ -565,9 +562,9 @@ if virt-customize -a "$WORK_FILE" --install qemu-guest-agent,curl,ca-certificate
     "max-file": "3"
   }
 }
-EOF' >/dev/null 2>&1
+DAEMON' >/dev/null 2>&1; then
     DOCKER_PREINSTALLED="yes"
-    msg_ok "Configured Docker daemon"
+    msg_ok "Installed and configured Docker"
   else
     msg_ok "Docker will be installed on first boot"
   fi
@@ -576,35 +573,40 @@ else
 fi
 
 msg_info "Finalizing image (hostname, SSH config)"
-# Set hostname and prepare for unique machine-id
-virt-customize -q -a "$WORK_FILE" --hostname "${HN}" >/dev/null 2>&1 || true
-virt-customize -q -a "$WORK_FILE" --run-command "truncate -s 0 /etc/machine-id" >/dev/null 2>&1 || true
-virt-customize -q -a "$WORK_FILE" --run-command "rm -f /var/lib/dbus/machine-id" >/dev/null 2>&1 || true
+
+# Prepare for unique machine-id
+FINALIZE_CMD='truncate -s 0 /etc/machine-id
+rm -f /var/lib/dbus/machine-id'
 
 # Configure SSH for Cloud-Init
 if [ "$USE_CLOUD_INIT" = "yes" ]; then
-  virt-customize -q -a "$WORK_FILE" --run-command "sed -i 's/^#*PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config" >/dev/null 2>&1 || true
-  virt-customize -q -a "$WORK_FILE" --run-command "sed -i 's/^#*PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config" >/dev/null 2>&1 || true
+  FINALIZE_CMD+='
+sed -i "s/^#*PermitRootLogin.*/PermitRootLogin yes/" /etc/ssh/sshd_config
+sed -i "s/^#*PasswordAuthentication.*/PasswordAuthentication yes/" /etc/ssh/sshd_config'
 else
   # Configure auto-login for nocloud images (no Cloud-Init)
-  virt-customize -q -a "$WORK_FILE" --run-command "mkdir -p /etc/systemd/system/serial-getty@ttyS0.service.d" >/dev/null 2>&1 || true
-  virt-customize -q -a "$WORK_FILE" --run-command 'cat > /etc/systemd/system/serial-getty@ttyS0.service.d/autologin.conf << EOF
+  FINALIZE_CMD+='
+mkdir -p /etc/systemd/system/serial-getty@ttyS0.service.d /etc/systemd/system/getty@tty1.service.d
+cat > /etc/systemd/system/serial-getty@ttyS0.service.d/autologin.conf << "AUTOLOGIN"
 [Service]
 ExecStart=
-ExecStart=-/sbin/agetty --autologin root --noclear %I \$TERM
-EOF' >/dev/null 2>&1 || true
-  virt-customize -q -a "$WORK_FILE" --run-command "mkdir -p /etc/systemd/system/getty@tty1.service.d" >/dev/null 2>&1 || true
-  virt-customize -q -a "$WORK_FILE" --run-command 'cat > /etc/systemd/system/getty@tty1.service.d/autologin.conf << EOF
+ExecStart=-/sbin/agetty --autologin root --noclear %I $TERM
+AUTOLOGIN
+cat > /etc/systemd/system/getty@tty1.service.d/autologin.conf << "AUTOLOGIN"
 [Service]
 ExecStart=
-ExecStart=-/sbin/agetty --autologin root --noclear %I \$TERM
-EOF' >/dev/null 2>&1 || true
+ExecStart=-/sbin/agetty --autologin root --noclear %I $TERM
+AUTOLOGIN'
 fi
+
+# Set hostname and apply the finalization steps in a single appliance boot
+virt-customize -q -a "$WORK_FILE" --hostname "${HN}" --run-command "$FINALIZE_CMD" >/dev/null 2>&1 || true
 msg_ok "Finalized image"
 
 # Create first-boot Docker install script (fallback if virt-customize failed)
 if [ "$DOCKER_PREINSTALLED" = "no" ]; then
-  if virt-customize -q -a "$WORK_FILE" --run-command 'cat > /root/install-docker.sh << "DOCKERSCRIPT"
+  # Write the first-boot script and its unit in a single appliance boot
+  if ! virt-customize -q -a "$WORK_FILE" --run-command 'cat > /root/install-docker.sh << "DOCKERSCRIPT"
 #!/bin/bash
 exec > /var/log/install-docker.log 2>&1
 echo "[$(date)] Starting Docker installation"
@@ -633,9 +635,8 @@ systemctl restart docker
 touch /root/.docker-installed
 echo "[$(date)] Docker installation completed"
 DOCKERSCRIPT
-chmod +x /root/install-docker.sh' >/dev/null 2>&1; then
-
-    virt-customize -q -a "$WORK_FILE" --run-command 'cat > /etc/systemd/system/install-docker.service << "DOCKERSERVICE"
+chmod +x /root/install-docker.sh
+cat > /etc/systemd/system/install-docker.service << "DOCKERSERVICE"
 [Unit]
 Description=Install Docker on First Boot
 After=network-online.target
@@ -650,8 +651,7 @@ RemainAfterExit=yes
 [Install]
 WantedBy=multi-user.target
 DOCKERSERVICE
-systemctl enable install-docker.service' >/dev/null 2>&1 || true
-  else
+systemctl enable install-docker.service' >/dev/null 2>&1; then
     msg_warn "virt-customize failed for this image. Docker must be installed manually after first boot:"
     msg_warn "  curl -fsSL https://get.docker.com | sh"
   fi
